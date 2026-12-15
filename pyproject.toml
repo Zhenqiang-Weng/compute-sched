@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "compute-sched"
+version = "1.2.0"
+description = "Machine-wide unified Google Colab + Kaggle GPU/CPU compute scheduler daemon, CLI, and zero-dependency stdio MCP server for multi-agent workflows."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Zhenqiang Weng" },
+]
+keywords = ["mcp", "colab", "kaggle", "gpu-scheduler", "compute", "daemon", "ai-agents"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Zhenqiang-Weng/compute-sched"
+Repository = "https://github.com/Zhenqiang-Weng/compute-sched"
+Issues = "https://github.com/Zhenqiang-Weng/compute-sched/issues"
+
+[project.scripts]
+compute-sched = "compute_sched.cli:main"
+compute-sched-mcp = "compute_sched.mcp_server:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/compute_sched"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = ["E501"]

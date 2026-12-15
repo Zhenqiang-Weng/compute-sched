@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Runtime state & secrets
+state.json
+protected_sessions.json
+config.json
+.env
+.env.*
+*.log
+*.lock
+
+# OS / Editors
+.DS_Store
+._*
+.vscode/
+.idea/

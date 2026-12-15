@@ -1,0 +1,39 @@
+{
+  "sched_dir": null,
+  "preferred_storage_roots": [],
+  "colab_mcp_bin": null,
+  "kaggle_bin": null,
+  "owned_session_prefix": "usched-",
+  "remote_workdir_root": "/content/usched_jobs",
+  "colab_auto_tiers": [
+    "colab_l4",
+    "colab_t4",
+    "colab_g4",
+    "colab_h100",
+    "colab_a100"
+  ],
+  "protected_sessions": [],
+  "protected_endpoints": [],
+  "protected_files": [],
+  "enable_colab": true,
+  "enable_kaggle": true,
+  "forbid_kaggle_competitions_submit": true,
+  "force_kaggle_private": true,
+  "policy": {
+    "poll_interval_s": 20.0,
+    "max_colab_gpus": 1,
+    "max_colab_cpus": 1,
+    "max_kaggle_gpus": 2,
+    "max_kaggle_cpus": 4,
+    "colab_create_timeout_s": 40.0,
+    "colab_idle_stop_minutes": 5.0,
+    "colab_keepalive_minutes": 15.0,
+    "colab_token_rotate_margin_minutes": 5.0,
+    "kaggle_gpu_full_cooldown_s": 120.0,
+    "colab_a100_cooldown_s": 180.0,
+    "colab_h100_cooldown_s": 180.0,
+    "colab_g4_cooldown_s": 180.0,
+    "colab_l4_cooldown_s": 180.0,
+    "colab_t4_cooldown_s": 120.0
+  }
+}
