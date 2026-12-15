@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .cli import build_status_payload
+from .cli import _daemon_alive, build_status_payload
 from .config import load_config
 from .store import SchedulerStore
 
@@ -70,7 +70,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
                 "local_output_dir": {"type": "string", "description": "Local destination directory for downloaded outputs."},
                 "resume_command": {"type": "string", "description": "Optional command used if requeued after VM preemption."},
                 "high_mem": {"type": "boolean", "default": True},
-                "max_minutes": {"type": "integer", "default": 360},
+                "max_minutes": {"type": ["integer", "null"], "default": None, "description": "Optional advisory runtime estimate (null = no timeout cap)."},
                 "notes": {"type": "string", "default": ""},
             },
             "required": ["job_id", "command"],
@@ -146,7 +146,7 @@ def dispatch_tool(store: SchedulerStore, name: str, args: dict[str, Any]) -> dic
     if name == "sched_status":
         return build_status_payload(store, project=args.get("project"))
     if name == "sched_submit_colab":
-        return store.enqueue_colab_job(
+        rec = store.enqueue_colab_job(
             job_id=str(args["job_id"]),
             command=str(args["command"]),
             backend=str(args.get("backend", "auto")),
@@ -160,11 +160,18 @@ def dispatch_tool(store: SchedulerStore, name: str, args: dict[str, Any]) -> dic
             local_output_dir=args.get("local_output_dir"),
             resume_command=args.get("resume_command"),
             high_mem=bool(args.get("high_mem", True)),
-            max_minutes=int(args.get("max_minutes", 360)),
+            max_minutes=int(args["max_minutes"]) if args.get("max_minutes") is not None else None,
             notes=str(args.get("notes", "")),
         )
+        alive, _ = _daemon_alive(store)
+        rec["daemon_alive"] = alive
+        if not alive:
+            rec["warning"] = (
+                "Scheduler daemon is not running; this job will stay queued until `compute-sched daemon ensure` is run."
+            )
+        return rec
     if name == "sched_submit_kaggle":
-        return store.enqueue_kaggle_job(
+        rec = store.enqueue_kaggle_job(
             job_id=str(args["job_id"]),
             kernel_dir=str(args["kernel_dir"]),
             project=str(args.get("project", "default")),
@@ -174,6 +181,13 @@ def dispatch_tool(store: SchedulerStore, name: str, args: dict[str, Any]) -> dic
             local_output_dir=args.get("local_output_dir"),
             notes=str(args.get("notes", "")),
         )
+        alive, _ = _daemon_alive(store)
+        rec["daemon_alive"] = alive
+        if not alive:
+            rec["warning"] = (
+                "Scheduler daemon is not running; this job will stay queued until `compute-sched daemon ensure` is run."
+            )
+        return rec
     if name == "sched_job_detail":
         jid = str(args["job_id"])
         snap = store.read_snapshot()

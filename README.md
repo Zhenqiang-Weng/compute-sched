@@ -1,146 +1,149 @@
+<!-- mcp-name: io.github.Zhenqiang-Weng/compute-sched -->
+
 # compute-sched
 
 [English](README.md) | [中文](README_zh.md)
 
-A **zero-dependency** Python machine-wide **Google Colab + Kaggle GPU/CPU Compute Scheduler** daemon, CLI (`compute-sched`), and stdio **MCP server** (`compute-sched-mcp`) designed for safe multi-agent sharing across **Antigravity**, **Codex CLI**, **OpenCode**, **Claude Code**, **Cursor**, and local scripts.
+**Queue Google Colab and Kaggle GPU/CPU jobs from any AI coding agent (Antigravity, Codex CLI, Claude Code, Cursor, OpenCode) without quota races, leaked idle VMs, or cross-project collisions — zero third-party runtime dependencies.**
 
-## Why?
+## Who This Is For
 
-When multiple AI coding agents or projects submit remote GPU experiments concurrently:
-- Direct Colab calls race for GPU quotas (`HTTP 412`), leak idle VMs burning Compute Units (CCU), or accidentally stop sibling sessions.
-- Kaggle enforces a strict concurrent batch GPU cap and rejects macOS `._*` AppleDouble files from exFAT external drives.
+- ML researchers, Kaggle builders, and developers running multiple projects or AI coding agents against Google Colab and/or Kaggle GPUs.
+- Anyone tired of `HTTP 412` quota races, forgotten Colab VMs burning Compute Units (CCU), or macOS `._*` AppleDouble failures on Kaggle uploads.
 
-`compute-sched` solves this with a single background daemon + cross-process file-locked state store:
-- **Zero-contention multi-client MCP**: Multiple agents call `compute-sched-mcp` concurrently (only locked queue operations), while the single daemon exclusively owns [`colab-local-mcp`](https://github.com/Zhenqiang-Weng/colab-local-mcp) and the `kaggle` CLI.
-- **Configurable GPU Auto-Fallback**: `backend="auto"` walks your configured tier list (default `L4 -> T4 -> G4 -> H100 -> A100`) with per-tier cooldown backoff, 15-minute keepalive, automatic preemption requeue, tarball output download, and 5-minute idle VM auto-stop.
-- **Hard Safety Guardrails**:
-  - Only manages Colab sessions matching `owned_session_prefix` (default `usched-`) and respects `protected_sessions` / `protected_endpoints`.
-  - Forces `is_private=true` on pushed Kaggle kernels and blocks `kaggle competitions submit` by default.
-  - Stages bundles/kernels in clean local temp directories (stripping `.git`, `.venv`, `.env`, and macOS `._*` files).
+> **Architecture mental model:**
+> ```text
+> AI Clients (Antigravity / Codex / Claude Code / Cursor / OpenCode)
+>     └── compute-sched-mcp (file-locked queue facade)
+>             └── compute-sched daemon (single background owner)
+>                     ├── colab-local-mcp ──▶ Google Colab (L4/T4/G4/H100/A100/CPU)
+>                     └── kaggle CLI      ──▶ Kaggle (private 2xT4 GPU / CPU, 0 Colab CCU)
+> ```
+> If you only want queued Colab runs through `compute-sched`, you only need [`colab-local-mcp`](https://github.com/Zhenqiang-Weng/colab-local-mcp) **installed and authenticated** — you do not even need to register it separately in your AI client.
 
-## MCP Tools (6 Tools)
+## 60-Second Quick Start
 
-| Tool | Description |
-| :--- | :--- |
-| `sched_status` | Inspect daemon liveness, owned Colab sessions, cooldowns, active & finished jobs (filterable by `project`) |
-| `sched_submit_colab` | Queue a Colab command job (`auto` fallback or explicit `colab_h100`/`colab_a100`/`colab_g4`/`colab_l4`/`colab_t4`/`colab_cpu`) |
-| `sched_submit_kaggle` | Queue a private Kaggle GPU (`2xT4`) or CPU kernel job (with optional private dataset push) |
-| `sched_job_detail` | Retrieve full metadata, status, backend assignment, error, and downloaded files for a job |
-| `sched_job_logs` | Read trailing remote or downloaded log lines for a job |
-| `sched_cancel` | Cancel a queued job immediately or signal the daemon to stop a running owned job |
+### 1. Install (no clone needed)
 
-## Prerequisites
-
-- **Python `>= 3.11`** (zero third-party runtime dependencies for `compute-sched` itself)
-- For **Colab backend**: [`colab-local-mcp`](https://github.com/Zhenqiang-Weng/colab-local-mcp) installed and signed in
-- For **Kaggle backend**: `kaggle` CLI installed and configured (`~/.kaggle/kaggle.json`)
-
-## Quick Start
-
-### 1. Install
+Requires **Python `>= 3.11`** (zero runtime dependencies).
 
 ```bash
-uv tool install .
-# or: pip install .
+uv tool install --python 3.12 git+https://github.com/Zhenqiang-Weng/compute-sched.git
 ```
 
-### 2. Initialize & Customize Configuration
+Install at least one backend (you do not need both):
+- **Colab backend**: `uv tool install --python 3.12 git+https://github.com/Zhenqiang-Weng/colab-local-mcp.git && colab-local-mcp auth login`
+- **Kaggle backend**: `uv tool install kaggle` and save your API token to `~/.kaggle/kaggle.json` (`chmod 600`)
+
+### 2. Start the Background Daemon & Verify
 
 ```bash
-compute-sched config init
-compute-sched config show
-
-# Optional: point to colab-local-mcp / kaggle if not on PATH
-compute-sched config set colab_mcp_bin /path/to/colab-local-mcp
-compute-sched config set kaggle_bin /path/to/kaggle
-
-# Optional: customize auto GPU fallback order
-compute-sched config set colab_auto_tiers colab_a100,colab_l4,colab_t4
-
-# Optional: adjust concurrency or idle-stop timeout
-compute-sched config set policy.max_colab_gpus 1
-compute-sched config set policy.colab_idle_stop_minutes 5
+compute-sched daemon ensure
+compute-sched doctor
 ```
 
-### 3. Start the Background Daemon
+Expected output:
 
-```bash
-compute-sched daemon start --interval 20
-compute-sched status
+```text
+compute-sched doctor (OK) — v1.3.0
+- Config file: ~/.config/compute-sched/config.json (exists=False)
+- State dir:   ~/.local/state/compute-sched
+- MCP binary:  ~/.local/bin/compute-sched-mcp
+- Daemon:      alive=True (pid=12345)
+- Backend [colab]: ok=True (executable=~/.local/bin/colab-local-mcp)
 ```
 
-### 4. Connect MCP Clients
+### 3. Connect Your MCP Client (1 Command, Safe Backup)
 
 ```bash
-compute-sched mcp-config --client antigravity
-compute-sched mcp-config --client codex
-compute-sched mcp-config --client opencode
-compute-sched mcp-config --client claude
+compute-sched install-mcp --client codex --dry-run
+compute-sched install-mcp --client codex
+
+# Also supported: antigravity, claude, cursor, opencode
+compute-sched install-mcp --client antigravity
+compute-sched install-mcp --client claude
+compute-sched install-mcp --client cursor
+compute-sched install-mcp --client opencode
+
+# Optional: install bundled Antigravity SKILL.md from the installed wheel
+compute-sched install-skill
 ```
 
-## Configuration Reference
-
-Precedence (highest to lowest): **CLI flags (`--config`, `--sched-dir`) > Environment variables (`COMPUTE_SCHED_*`) > `~/.config/compute-sched/config.json` > Built-in defaults**.
-
-| Config Key | Environment Variable | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `sched_dir` | `COMPUTE_SCHED_DIR` | `~/.local/state/compute-sched` | Persistent state, inbox, logs, and default output root |
-| `preferred_storage_roots` | — | `[]` | Optional external SSD paths auto-used when mounted (if `sched_dir` unset) |
-| `colab_mcp_bin` | `COMPUTE_SCHED_COLAB_MCP_BIN` | auto (`PATH`) | Path to `colab-local-mcp` binary |
-| `kaggle_bin` | `COMPUTE_SCHED_KAGGLE_BIN` | auto (`PATH`) | Path to `kaggle` CLI binary |
-| `owned_session_prefix` | `COMPUTE_SCHED_SESSION_PREFIX` | `usched-` | Required prefix for daemon-owned Colab sessions |
-| `remote_workdir_root` | `COMPUTE_SCHED_REMOTE_WORKDIR_ROOT` | `/content/usched_jobs` | Remote Colab workdir parent |
-| `colab_auto_tiers` | `COMPUTE_SCHED_COLAB_AUTO_TIERS` | `colab_l4,colab_t4,colab_g4,colab_h100,colab_a100` | Ordered GPU fallback sequence for `backend="auto"` |
-| `protected_sessions` | — | `[]` | Extra Colab session names never touched by the daemon |
-| `protected_endpoints` | — | `[]` | Extra Colab endpoint IDs never touched by the daemon |
-| `protected_files` | — | `[]` | Additional JSON files merged with `<sched_dir>/protected_sessions.json` |
-| `enable_colab` | `COMPUTE_SCHED_ENABLE_COLAB` | `true` | Enable/disable Colab backend |
-| `enable_kaggle` | `COMPUTE_SCHED_ENABLE_KAGGLE` | `true` | Enable/disable Kaggle backend |
-| `forbid_kaggle_competitions_submit` | `COMPUTE_SCHED_FORBID_KAGGLE_SUBMIT` | `true` | Block `kaggle competitions submit` |
-| `force_kaggle_private` | `COMPUTE_SCHED_FORCE_KAGGLE_PRIVATE` | `true` | Force `is_private=true` on Kaggle kernels |
-
-Policy keys (`compute-sched config set policy.<key> <value>`): `poll_interval_s`, `max_colab_gpus`, `max_colab_cpus`, `max_kaggle_gpus`, `max_kaggle_cpus`, `colab_create_timeout_s`, `colab_idle_stop_minutes`, `colab_keepalive_minutes`, `colab_token_rotate_margin_minutes`, `kaggle_gpu_full_cooldown_s`, `colab_h100_cooldown_s`, `colab_a100_cooldown_s`, `colab_g4_cooldown_s`, `colab_l4_cooldown_s`, `colab_t4_cooldown_s`.
-
-Protect any running personal Colab session at any time:
+## First Useful Example
 
 ```bash
-compute-sched config protect-session my-interactive-session
-compute-sched config protect-endpoint gpu-t4-s-example
-```
-
-## CLI Examples
-
-```bash
-# Submit a Colab job
+# Submit a Colab job (backend="auto" tries your configured GPU tiers with cooldown backoff)
 compute-sched submit-colab \
   --job-id exp_01 \
   --project my-project \
   --backend auto \
   --bundle-dir ./src_pkg \
   --command "python3 run.py --out out/" \
-  --out-dir ./runs/exp_01
+  --out-dir ./runs/exp_01 \
+  --start-daemon
 
-# Submit a private Kaggle kernel
-compute-sched submit-kaggle \
-  --job-id kg_01 \
-  --project my-project \
-  --kernel-dir ./kaggle_kernel \
-  --out-dir ./runs/kg_01
-
-# Monitor, inspect logs, or cancel
+# Check status, explain why a job is waiting, tail logs, or cancel
 compute-sched status --project my-project
+compute-sched explain exp_01
 compute-sched logs exp_01 --tail 80
 compute-sched cancel exp_01
 ```
 
-## Agent Skill
+> Note: `backend="auto"` selects automatically across your configured **Colab** tiers (`colab_auto_tiers`). To run on Kaggle (`2xT4`, up to 12h, 0 Colab CCU), use `submit-kaggle` / `sched_submit_kaggle`. Jobs have **no forced timeout cap** by default (`max_minutes: null`).
 
-An optional Antigravity/agent skill template is bundled at [`skill/SKILL.md`](skill/SKILL.md).
+## Troubleshooting
 
-## Testing
+| Symptom | Likely cause | Resolution |
+| :--- | :--- | :--- |
+| Job stays `queued` | Daemon not running or tier in cooldown | Run `compute-sched explain <job_id>` and `compute-sched daemon ensure` |
+| `colab-local-mcp` not found | Not installed or not on `PATH` | Run `compute-sched doctor --backend colab` and `compute-sched config set colab_mcp_bin /path/to/colab-local-mcp` |
+| `daemon run-once --dry-run` shows skipped jobs | Concurrency cap or cooldown active | Inspect `skipped_queued` reasons (`--dry-run` never mutates queue state) |
+| Corrupted `state.json` error | Disk interrupted mid-write | Scheduler preserves a `state.json.corrupt.<ts>` backup instead of wiping your queue; inspect/restore it |
+| `command not found` | Tool bin dir not on `PATH` | Run `uv tool update-shell` and reopen your terminal |
+
+## Companion Repositories
+
+- [`colab-local-mcp`](https://github.com/Zhenqiang-Weng/colab-local-mcp) — Direct interactive Google Colab + native Google Drive mount MCP server (also serves as `compute-sched`'s Colab backend).
+
+## MCP Tool Reference (6 Tools)
+
+| Tool | Description |
+| :--- | :--- |
+| `sched_status` | Inspect daemon health, owned Colab sessions, cooldowns, active & finished jobs (filterable by `project`) |
+| `sched_submit_colab` | Queue a Colab command job (`auto` or explicit `colab_h100`/`colab_a100`/`colab_g4`/`colab_l4`/`colab_t4`/`colab_cpu`) |
+| `sched_submit_kaggle` | Queue a private Kaggle GPU (`2xT4`) or CPU kernel job (with optional private dataset push) |
+| `sched_job_detail` | Retrieve full metadata, status, backend assignment, error, and downloaded files for a job |
+| `sched_job_logs` | Read trailing remote or downloaded log lines for a job |
+| `sched_cancel` | Cancel a queued job immediately or request confirmed stop of a running owned Colab job |
+
+## Safety Guardrails & Reliability Guarantees
+
+- **Protected Colab sessions**: Only manages sessions starting with `owned_session_prefix` (default `usched-`) and dynamically reloads `protected_sessions` / `protected_endpoints` before every tick (`compute-sched config protect-session <name>`).
+- **Zero forgotten VMs**: Allocated Colab runtimes are persisted to `state.json` immediately on creation, before follow-up status probes.
+- **Confirmed cancellation**: Failed remote cancels transition to `cancel_unconfirmed` rather than falsely reporting `cancelled`.
+- **Kaggle guardrails**: Forces `is_private=true`, blocks `kaggle competitions submit`, and strips `.git`, `.venv`, `.env`, and macOS `._*` files via clean temp staging.
+
+## Advanced Configuration
+
+Precedence: **CLI flags (`--config`, `--sched-dir`) > Environment variables (`COMPUTE_SCHED_*`) > `~/.config/compute-sched/config.json` > Built-in defaults**.
 
 ```bash
-pytest -v
+compute-sched config init
+compute-sched config show
+compute-sched config set colab_auto_tiers colab_a100,colab_l4,colab_t4
+compute-sched config set policy.max_colab_gpus 1
+compute-sched config set policy.colab_idle_stop_minutes 5
+compute-sched config protect-session my-interactive-session
+compute-sched config keys
+```
+
+## Development & Testing
+
+```bash
+git clone https://github.com/Zhenqiang-Weng/compute-sched.git
+cd compute-sched
+uv sync
+uv run pytest -v
 ```
 
 ## License

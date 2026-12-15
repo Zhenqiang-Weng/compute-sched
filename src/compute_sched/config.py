@@ -216,21 +216,22 @@ def _read_config_file(path: Path) -> dict[str, Any]:
 def discover_colab_mcp_bin(explicit: str | None = None) -> str:
     if explicit:
         return str(Path(explicit).expanduser())
+    # Preserve venv symlink (do NOT call .resolve() on sys.executable)
+    py_sibling = Path(sys.executable).parent / "colab-local-mcp"
+    if py_sibling.is_file() and os.access(py_sibling, os.X_OK):
+        return str(py_sibling.absolute())
     found = shutil.which("colab-local-mcp")
     if found:
         return found
-    py_sibling = Path(sys.executable).resolve().parent / "colab-local-mcp"
-    if py_sibling.is_file():
-        return str(py_sibling)
     return "colab-local-mcp"
 
 
 def discover_kaggle_bin(explicit: str | None = None) -> str:
     if explicit:
         return str(Path(explicit).expanduser())
-    py_sibling = Path(sys.executable).resolve().parent / "kaggle"
-    if py_sibling.is_file():
-        return str(py_sibling)
+    py_sibling = Path(sys.executable).parent / "kaggle"
+    if py_sibling.is_file() and os.access(py_sibling, os.X_OK):
+        return str(py_sibling.absolute())
     found = shutil.which("kaggle")
     if found:
         return found

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "compute-sched"
-version = "1.2.0"
+version = "1.3.0"
 description = "Machine-wide unified Google Colab + Kaggle GPU/CPU compute scheduler daemon, CLI, and zero-dependency stdio MCP server for multi-agent workflows."
 readme = "README.md"
 license = { file = "LICENSE" }

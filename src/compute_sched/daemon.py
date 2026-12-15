@@ -15,15 +15,39 @@ from typing import Any
 
 from .backends import (
     BackendCapacityFull,
+    BackendUnavailableError,
     ColabMCPClient,
     KaggleCLIAdapter,
     pack_bundle_dir_clean,
 )
 from .store import (
     SchedulerStore,
+    make_remote_job_id,
     stable_root_tag,
     utc_now_iso,
 )
+
+
+def daemon_lock_path(root: Path) -> Path:
+    tag = stable_root_tag(root)
+    return Path(tempfile.gettempdir()) / f"compute_sched_daemon_{tag}.lock"
+
+
+def is_daemon_lock_held(root: Path) -> bool:
+    """Return True iff another process currently holds the exclusive daemon flock."""
+    lock_p = daemon_lock_path(root)
+    if not lock_p.exists():
+        return False
+    try:
+        with open(lock_p, "r+", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
 
 TIER_SPEC_MAP: dict[str, tuple[str, str | None, bool]] = {
     "colab_h100": ("colab_h100", "H100", False),
@@ -84,6 +108,7 @@ class UnifiedSchedulerDaemon:
             force_private=self.config.force_kaggle_private,
         )
         self._stop_requested = False
+        self._owns_daemon_lock = False
         self.log_path = self.store.logs_dir / "daemon.log"
 
     def _log(self, msg: str) -> None:
@@ -96,8 +121,7 @@ class UnifiedSchedulerDaemon:
             pass
 
     def _acquire_daemon_lock(self) -> Any:
-        tag = stable_root_tag(self.store.root)
-        lock_p = Path(tempfile.gettempdir()) / f"compute_sched_daemon_{tag}.lock"
+        lock_p = daemon_lock_path(self.store.root)
         fh = open(lock_p, "a+", encoding="utf-8")
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -112,6 +136,7 @@ class UnifiedSchedulerDaemon:
 
     def run_forever(self, *, poll_interval_s: float | None = None) -> None:
         lock_fh = self._acquire_daemon_lock()
+        self._owns_daemon_lock = True
         self._stop_requested = False
 
         def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -138,6 +163,7 @@ class UnifiedSchedulerDaemon:
                     time.sleep(min(0.5, max(0.05, deadline - time.time())))
             self._log("Daemon stopping cleanly on signal.")
         finally:
+            self._owns_daemon_lock = False
             try:
                 with self.store.locked_state(write=True) as st:
                     st["daemon"]["status"] = "stopped"
@@ -154,43 +180,155 @@ class UnifiedSchedulerDaemon:
             except Exception:
                 pass
 
-    def run_once(self) -> dict[str, Any]:
-        """Execute a single deterministic scheduling tick."""
+    def plan_once(self) -> dict[str, Any]:
+        """Compute a strictly read-only scheduling plan without mutating state, inbox, or remote backends."""
         now_ts = time.time()
-        summary: dict[str, Any] = {
+        snap = self.store.read_snapshot()
+        policy = snap["policy"]
+        jobs = list(snap["jobs"].values())
+        inbox_files = (
+            sorted(
+                p.name
+                for p in self.store.inbox_dir.glob("*.json")
+                if not p.name.startswith("._") and not p.name.endswith(".template")
+            )
+            if self.store.inbox_dir.is_dir()
+            else []
+        )
+        queued = [j for j in jobs if j["status"] == "queued"]
+        queued.sort(key=lambda j: (-int(j.get("priority", 50)), str(j.get("created_at", ""))))
+
+        running_k_gpu = sum(1 for j in jobs if j["kind"] == "kaggle_kernel" and j["status"] == "running" and j.get("kaggle_gpu"))
+        running_k_cpu = sum(1 for j in jobs if j["kind"] == "kaggle_kernel" and j["status"] == "running" and not j.get("kaggle_gpu"))
+        busy_c_gpu = sum(1 for s in snap["owned_colab_sessions"].values() if s.get("hardware") != "CPU" and s.get("current_job_id"))
+        busy_c_cpu = sum(1 for s in snap["owned_colab_sessions"].values() if s.get("hardware") == "CPU" and s.get("current_job_id"))
+        max_k_gpu = int(policy.get("max_kaggle_gpus", 2))
+        max_k_cpu = int(policy.get("max_kaggle_cpus", 4))
+        max_c_gpu = int(policy.get("max_colab_gpus", 1))
+        max_c_cpu = int(policy.get("max_colab_cpus", 1))
+
+        would_dispatch: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        for job in queued:
+            jid = job["job_id"]
+            if job["kind"] == "kaggle_kernel":
+                if not self.enable_kaggle:
+                    skipped.append({"job_id": jid, "reason": "kaggle_disabled"})
+                    continue
+                is_gpu = bool(job.get("kaggle_gpu"))
+                cd_key = "kaggle_gpu" if is_gpu else "kaggle_cpu"
+                if _in_cooldown(snap, cd_key, now_ts):
+                    skipped.append({"job_id": jid, "reason": f"{cd_key}_in_cooldown"})
+                elif is_gpu and running_k_gpu >= max_k_gpu:
+                    skipped.append({"job_id": jid, "reason": "max_kaggle_gpus_reached"})
+                elif not is_gpu and running_k_cpu >= max_k_cpu:
+                    skipped.append({"job_id": jid, "reason": "max_kaggle_cpus_reached"})
+                else:
+                    would_dispatch.append({"job_id": jid, "kind": "kaggle_kernel", "backend": job["backend"]})
+                    if is_gpu:
+                        running_k_gpu += 1
+                    else:
+                        running_k_cpu += 1
+            elif job["kind"] == "colab_cmd":
+                if not self.enable_colab:
+                    skipped.append({"job_id": jid, "reason": "colab_disabled"})
+                    continue
+                want_cpu = job["backend"] == "colab_cpu"
+                if want_cpu and busy_c_cpu >= max_c_cpu:
+                    skipped.append({"job_id": jid, "reason": "max_colab_cpus_reached"})
+                    continue
+                if not want_cpu and busy_c_gpu >= max_c_gpu:
+                    skipped.append({"job_id": jid, "reason": "max_colab_gpus_reached"})
+                    continue
+                tiers = self._select_colab_tier_sequence(job["backend"], snap, now_ts)
+                if not tiers:
+                    skipped.append({"job_id": jid, "reason": "all_matching_tiers_in_cooldown"})
+                    continue
+                would_dispatch.append(
+                    {"job_id": jid, "kind": "colab_cmd", "candidate_tiers": [t[0] for t in tiers]}
+                )
+                if want_cpu:
+                    busy_c_cpu += 1
+                else:
+                    busy_c_gpu += 1
+
+        idle_limit_s = float(policy.get("colab_idle_stop_minutes", 5.0)) * 60.0
+        would_stop_idle = [
+            sname
+            for sname, srec in snap["owned_colab_sessions"].items()
+            if sname.startswith(self.config.owned_session_prefix)
+            and not srec.get("current_job_id")
+            and (now_ts - (_parse_iso(srec.get("idle_since")) or _parse_iso(srec.get("created_at")) or now_ts)) >= idle_limit_s
+        ]
+
+        return {
             "ts": utc_now_iso(),
-            "ingested": [],
-            "polled_kaggle": 0,
-            "polled_colab": 0,
-            "dispatched": [],
-            "requeued": [],
-            "stopped_idle_sessions": [],
-            "errors": [],
+            "dry_run": True,
+            "mutated": False,
+            "pending_inbox_tickets": inbox_files,
+            "running_kaggle": sum(1 for j in jobs if j["kind"] == "kaggle_kernel" and j["status"] == "running"),
+            "running_colab": sum(1 for j in jobs if j["kind"] == "colab_cmd" and j["status"] == "running"),
+            "would_dispatch": would_dispatch,
+            "skipped_queued": skipped,
+            "would_stop_idle_sessions": would_stop_idle,
         }
 
-        ingested = self.store.ingest_inbox_tickets()
-        summary["ingested"] = ingested
-        if ingested:
-            self._log(f"Ingested inbox tickets: {ingested}")
+    def run_once(self) -> dict[str, Any]:
+        """Execute a single deterministic scheduling tick (or non-mutating plan when dry_run=True)."""
+        if self.dry_run:
+            return self.plan_once()
 
-        if self.enable_kaggle:
-            self._poll_kaggle_jobs(summary, now_ts)
+        lock_fh: Any = None
+        if not self._owns_daemon_lock:
+            lock_fh = self._acquire_daemon_lock()
+        try:
+            # Refresh dynamically configured protected sessions/endpoints before any lifecycle decision
+            prot_names, prot_eps = self.store.load_protected()
+            if hasattr(self.colab, "protected_sessions"):
+                self.colab.protected_sessions = set(prot_names)
+            if hasattr(self.colab, "protected_endpoints"):
+                self.colab.protected_endpoints = set(prot_eps)
 
-        if self.enable_colab:
-            self._poll_colab_sessions_and_jobs(summary, now_ts)
+            now_ts = time.time()
+            summary: dict[str, Any] = {
+                "ts": utc_now_iso(),
+                "ingested": [],
+                "polled_kaggle": 0,
+                "polled_colab": 0,
+                "dispatched": [],
+                "requeued": [],
+                "stopped_idle_sessions": [],
+                "errors": [],
+            }
 
-        self._dispatch_queued_jobs(summary, now_ts)
+            ingested = self.store.ingest_inbox_tickets()
+            summary["ingested"] = ingested
+            if ingested:
+                self._log(f"Ingested inbox tickets: {ingested}")
 
-        if self.enable_colab:
-            self._gc_idle_colab_sessions(summary, now_ts)
+            if self.enable_kaggle:
+                self._poll_kaggle_jobs(summary, now_ts)
 
-        with self.store.locked_state(write=True) as st:
-            st["daemon"]["last_heartbeat"] = utc_now_iso()
-            st["daemon"]["tick_count"] = int(st["daemon"].get("tick_count", 0)) + 1
-            st["daemon"]["last_tick_summary"] = summary
-            if st["daemon"].get("pid") is None:
-                st["daemon"]["pid"] = os.getpid()
-        return summary
+            if self.enable_colab:
+                self._poll_colab_sessions_and_jobs(summary, now_ts)
+
+            self._dispatch_queued_jobs(summary, now_ts)
+
+            if self.enable_colab:
+                self._gc_idle_colab_sessions(summary, now_ts)
+
+            with self.store.locked_state(write=True) as st:
+                st["daemon"]["last_heartbeat"] = utc_now_iso()
+                st["daemon"]["tick_count"] = int(st["daemon"].get("tick_count", 0)) + 1
+                st["daemon"]["last_tick_summary"] = summary
+            return summary
+        finally:
+            if lock_fh is not None:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                    lock_fh.close()
+                except Exception:
+                    pass
 
     def _poll_kaggle_jobs(self, summary: dict[str, Any], now_ts: float) -> None:
         snap = self.store.read_snapshot()
@@ -265,20 +403,32 @@ class UnifiedSchedulerDaemon:
                 continue
 
             if job.get("cancel_requested"):
+                cancel_err: str | None = None
                 try:
                     self.colab.job_cancel(sname, c_jid)
-                except Exception:
-                    pass
-                with self.store.locked_state(write=True) as st:
-                    jrec = st["jobs"][jid]
-                    jrec["status"] = "cancelled"
-                    jrec["finished_at"] = utc_now_iso()
-                    jrec["updated_at"] = utc_now_iso()
-                    jrec["last_error"] = jrec.get("cancel_reason", "cancelled")
-                    if sname in st["owned_colab_sessions"]:
-                        st["owned_colab_sessions"][sname]["current_job_id"] = None
-                        st["owned_colab_sessions"][sname]["idle_since"] = utc_now_iso()
-                self._log(f"Cancelled Colab job {jid} on {sname}")
+                except Exception as exc:
+                    err_low = str(exc).lower()
+                    if "not_found" not in err_low and "no longer active" not in err_low:
+                        cancel_err = str(exc)
+                if cancel_err is not None:
+                    with self.store.locked_state(write=True) as st:
+                        jrec = st["jobs"][jid]
+                        jrec["status"] = "cancel_unconfirmed"
+                        jrec["updated_at"] = utc_now_iso()
+                        jrec["last_error"] = f"Remote cancel unconfirmed: {cancel_err}"
+                    summary["errors"].append(f"colab_job_cancel({jid}): {cancel_err}")
+                    self._log(f"Cancel UNCONFIRMED for Colab job {jid} on {sname}: {cancel_err}")
+                else:
+                    with self.store.locked_state(write=True) as st:
+                        jrec = st["jobs"][jid]
+                        jrec["status"] = "cancelled"
+                        jrec["finished_at"] = utc_now_iso()
+                        jrec["updated_at"] = utc_now_iso()
+                        jrec["last_error"] = jrec.get("cancel_reason", "cancelled")
+                        if sname in st["owned_colab_sessions"]:
+                            st["owned_colab_sessions"][sname]["current_job_id"] = None
+                            st["owned_colab_sessions"][sname]["idle_since"] = utc_now_iso()
+                    self._log(f"Cancelled Colab job {jid} on {sname}")
                 continue
 
             srec = snap["owned_colab_sessions"].get(sname, {})
@@ -601,19 +751,38 @@ class UnifiedSchedulerDaemon:
                 try:
                     self._log(f"Attempting Colab create {sname} (gpu={gpu_arg}, high_mem={hm}) for {jid}")
                     cres = self.colab.create_session(name=sname, gpu=gpu_arg, high_mem=hm, timeout=create_timeout)
-                    st_res = self.colab.session_status(sname)
+                    # Persist the allocated runtime IMMEDIATELY before any follow-up status probe
+                    # so a probe timeout can never leave an untracked billable VM behind.
                     with self.store.locked_state(write=True) as st:
                         st["owned_colab_sessions"][sname] = {
                             "name": sname,
                             "endpoint": cres.get("endpoint"),
                             "hardware": cres.get("hardware") or (gpu_arg or "CPU"),
                             "machine_shape": cres.get("machine_shape"),
+                            "state": "provisioning",
                             "created_at": utc_now_iso(),
-                            "token_expires_at": st_res.get("token_expires_at"),
-                            "last_probe_at": utc_now_iso(),
+                            "token_expires_at": None,
+                            "last_probe_at": None,
                             "current_job_id": None,
                             "idle_since": utc_now_iso(),
                         }
+                    try:
+                        st_res = self.colab.session_status(sname)
+                        with self.store.locked_state(write=True) as st:
+                            sr = st["owned_colab_sessions"][sname]
+                            sr["state"] = "ready"
+                            sr["token_expires_at"] = st_res.get("token_expires_at")
+                            sr["last_probe_at"] = utc_now_iso()
+                    except Exception as probe_exc:
+                        # Runtime IS tracked; record warning and proceed or retry on next tick without allocating another VM.
+                        summary["errors"].append(f"colab_session_status({sname}): {probe_exc}")
+                        self._log(f"Status probe failed on newly allocated {sname} (tracked safely): {probe_exc}")
+                        with self.store.locked_state(write=True) as st:
+                            st["jobs"][jid]["last_error"] = (
+                                f"Allocated {sname} but status probe failed ({probe_exc}); will retry on tracked session."
+                            )
+                            st["jobs"][jid]["updated_at"] = utc_now_iso()
+                        return False
                     chosen_session = sname
                     chosen_tier = tier_label
                     break
@@ -626,9 +795,20 @@ class UnifiedSchedulerDaemon:
                         st["jobs"][jid]["updated_at"] = utc_now_iso()
                     self._log(f"Tier {tier_label} full/timed out for {jid}: {exc}")
                     self._adopt_or_cleanup_orphan(sname)
+                except BackendUnavailableError as exc:
+                    with self.store.locked_state(write=True) as st:
+                        st["jobs"][jid]["last_error"] = f"Backend unavailable: {exc}"
+                        st["jobs"][jid]["updated_at"] = utc_now_iso()
+                    summary["errors"].append(f"colab_unavailable({jid}): {exc}")
+                    self._log(f"Colab backend unavailable for {jid}; stopping tier attempts: {exc}")
+                    return False
                 except Exception as exc:
+                    with self.store.locked_state(write=True) as st:
+                        st["jobs"][jid]["last_error"] = f"colab_create({tier_label}) error: {exc}"
+                        st["jobs"][jid]["updated_at"] = utc_now_iso()
                     summary["errors"].append(f"colab_create({tier_label}): {exc}")
-                    self._log(f"Tier {tier_label} error: {exc}")
+                    self._log(f"Tier {tier_label} error (stopping fallback): {exc}")
+                    return False
 
         if chosen_session is None or chosen_tier is None:
             return False
@@ -662,7 +842,7 @@ class UnifiedSchedulerDaemon:
                 if (int(job.get("retry_count", 0)) > 0 and job.get("resume_command"))
                 else job["command"]
             )
-            jname = f"usched_{jid}"
+            jname = make_remote_job_id(jid)
             jres = self.colab.job_start(
                 chosen_session,
                 job_name=jname,

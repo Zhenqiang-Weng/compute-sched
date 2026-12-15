@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import queue
@@ -45,6 +46,27 @@ class BackendCapacityFull(BackendError):
 
 class BackendSecurityError(PermissionError):
     """Raised when an operation violates protected-instance or submission guardrails."""
+
+
+class BackendUnavailableError(BackendError):
+    """Raised when a backend binary or authentication is missing/misconfigured (not capacity)."""
+
+
+REQUIRED_COLAB_TOOLS = frozenset(
+    {
+        "colab_session_list",
+        "colab_session_create",
+        "colab_session_status",
+        "colab_session_stop",
+        "colab_exec",
+        "colab_upload",
+        "colab_download",
+        "colab_job_start",
+        "colab_job_status",
+        "colab_job_logs",
+        "colab_job_cancel",
+    }
+)
 
 
 def _is_excluded_relpath(rel_parts: tuple[str, ...]) -> bool:
@@ -121,10 +143,13 @@ class ColabMCPClient:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._reader_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=40)
         self._responses: dict[int, queue.Queue[dict[str, Any]]] = {}
         self._resp_lock = threading.Lock()
         self._next_id = 1
         self._initialized = False
+        self._server_info: dict[str, Any] = {}
 
     def _assert_owned_session(self, session: str | None) -> None:
         if not session or not session.startswith(self.owned_session_prefix):
@@ -137,46 +162,92 @@ class ColabMCPClient:
 
     def _resolve_executable(self) -> str:
         candidate = Path(self.mcp_bin).expanduser()
-        if candidate.is_file():
+        if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
         found = shutil.which(self.mcp_bin)
-        if found:
+        if found and os.access(found, os.X_OK):
             return found
-        raise BackendError(
-            f"colab-local-mcp binary not found: {self.mcp_bin}. "
-            "Install colab-local-mcp or configure `colab_mcp_bin` via `compute-sched config set colab_mcp_bin /path/to/colab-local-mcp`."
+        raise BackendUnavailableError(
+            f"colab-local-mcp binary not found or not executable: {self.mcp_bin}. "
+            "Install colab-local-mcp (`uv tool install git+https://github.com/Zhenqiang-Weng/colab-local-mcp.git`) "
+            "or set `colab_mcp_bin` via `compute-sched config set colab_mcp_bin /path/to/colab-local-mcp`."
         )
+
+    def _stderr_summary(self) -> str:
+        lines = [ln for ln in self._stderr_tail if ln.strip()]
+        return " | ".join(lines[-5:]) if lines else ""
+
+    def _read_stderr_loop(self, proc: subprocess.Popen[bytes]) -> None:
+        assert proc.stderr is not None
+        try:
+            for raw in proc.stderr:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line:
+                    self._stderr_tail.append(line)
+        except Exception:
+            pass
 
     def _start_locked(self) -> None:
         if self._proc is not None and self._proc.poll() is None and self._initialized:
             return
         self._close_locked()
         exe = self._resolve_executable()
+        self._stderr_tail.clear()
         self._proc = subprocess.Popen(
             [exe],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             bufsize=0,
         )
         self._reader_thread = threading.Thread(
             target=self._read_loop, args=(self._proc,), daemon=True, name="colab-mcp-reader"
         )
         self._reader_thread.start()
-        init_res = self._rpc_locked(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "compute-sched", "version": __version__},
-            },
-            timeout=20.0,
+        self._stderr_thread = threading.Thread(
+            target=self._read_stderr_loop, args=(self._proc,), daemon=True, name="colab-mcp-stderr"
         )
-        if "error" in init_res:
+        self._stderr_thread.start()
+        try:
+            init_res = self._rpc_locked(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "compute-sched", "version": __version__},
+                },
+                timeout=20.0,
+            )
+        except Exception as exc:
+            stderr_msg = self._stderr_summary()
             self._close_locked()
-            raise BackendError(f"MCP initialize failed: {init_res['error']}")
+            detail = f" (stderr: {stderr_msg})" if stderr_msg else ""
+            raise BackendUnavailableError(f"colab-local-mcp failed during initialize: {exc}{detail}") from exc
+        if "error" in init_res:
+            stderr_msg = self._stderr_summary()
+            self._close_locked()
+            detail = f" (stderr: {stderr_msg})" if stderr_msg else ""
+            raise BackendUnavailableError(f"MCP initialize failed: {init_res['error']}{detail}")
+        self._server_info = dict((init_res.get("result") or {}).get("serverInfo") or {})
         self._send_notification_locked("notifications/initialized", {})
         self._initialized = True
+
+    def verify_handshake(self) -> dict[str, Any]:
+        """Verify MCP initialization and required Colab tool availability."""
+        with self._lock:
+            self._start_locked()
+            resp = self._rpc_locked("tools/list", {}, timeout=20.0)
+        if "error" in resp:
+            raise BackendUnavailableError(f"colab-local-mcp tools/list failed: {resp['error']}")
+        tools = {str(t.get("name")) for t in ((resp.get("result") or {}).get("tools") or []) if isinstance(t, dict)}
+        missing = sorted(REQUIRED_COLAB_TOOLS - tools)
+        return {
+            "ok": not missing,
+            "executable": self._resolve_executable(),
+            "server_info": self._server_info,
+            "tool_count": len(tools),
+            "missing_required_tools": missing,
+        }
 
     def _read_loop(self, proc: subprocess.Popen[bytes]) -> None:
         assert proc.stdout is not None
@@ -287,25 +358,31 @@ class ColabMCPClient:
         if "error" in resp:
             raise BackendError(f"MCP error in {name}: {resp['error']}")
         result = resp.get("result", {})
-        content = result.get("content", [])
         parsed: dict[str, Any] = {}
-        if isinstance(content, list) and content:
-            txt = "\n".join(
-                str(c.get("text", "")) for c in content if isinstance(c, dict) and c.get("type") == "text"
-            ).strip()
-            if txt:
-                try:
-                    obj = json.loads(txt)
-                    parsed = obj if isinstance(obj, dict) else {"value": obj}
-                except json.JSONDecodeError:
-                    parsed = {"text": txt}
-        elif isinstance(result, dict):
-            parsed = result
+        if isinstance(result.get("structuredContent"), dict):
+            parsed = dict(result["structuredContent"])
+        else:
+            content = result.get("content", [])
+            if isinstance(content, list) and content:
+                txt = "\n".join(
+                    str(c.get("text", "")) for c in content if isinstance(c, dict) and c.get("type") == "text"
+                ).strip()
+                if txt:
+                    try:
+                        obj = json.loads(txt)
+                        parsed = obj if isinstance(obj, dict) else {"value": obj}
+                    except json.JSONDecodeError:
+                        parsed = {"text": txt}
+            elif isinstance(result, dict):
+                parsed = result
 
         if result.get("isError") or parsed.get("ok") is False:
             err_msg = str(parsed.get("error") or parsed.get("text") or result)
-            if "412" in err_msg or "capacity" in err_msg.lower() or "too many active" in err_msg.lower():
+            low_err = err_msg.lower()
+            if "412" in err_msg or "capacity" in low_err or "too many active" in low_err:
                 raise BackendCapacityFull(err_msg)
+            if "auth" in low_err and ("login" in low_err or "credential" in low_err or "oauth" in low_err):
+                raise BackendUnavailableError(err_msg)
             raise BackendError(f"{name} failed: {err_msg}")
         return parsed
 

@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: uv sync --python ${{ matrix.python-version }}
+
+      - name: Run unit tests
+        run: uv run pytest -v
+
+      - name: Build wheel and verify clean installation
+        run: |
+          uv build
+          uv venv /tmp/clean-venv --python ${{ matrix.python-version }}
+          uv pip install --python /tmp/clean-venv/bin/python dist/*.whl
+          /tmp/clean-venv/bin/compute-sched --version
+          /tmp/clean-venv/bin/compute-sched install-skill --dry-run
+          /tmp/clean-venv/bin/compute-sched mcp-config --client codex

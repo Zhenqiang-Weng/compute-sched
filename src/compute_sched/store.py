@@ -39,12 +39,24 @@ VALID_STATUSES = frozenset(
         "dispatching",
         "running",
         "downloading",
+        "cancel_unconfirmed",
         "completed",
         "failed",
         "cancelled",
     }
 )
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+def make_remote_job_id(job_id: str, prefix: str = "usched_", max_len: int = 64) -> str:
+    """Build a deterministic Colab remote job ID guaranteed to fit within `max_len` (64 chars)."""
+    candidate = f"{prefix}{job_id}"
+    if len(candidate) <= max_len:
+        return candidate
+    digest = hashlib.sha256(job_id.encode("utf-8")).hexdigest()[:8]
+    keep = max(1, max_len - len(prefix) - 1 - len(digest))
+    head = job_id[:keep].rstrip("._-") or "job"
+    return f"{prefix}{head}_{digest}"
 
 
 def stable_root_tag(root: Path) -> str:
@@ -181,9 +193,23 @@ class SchedulerStore:
         if not self.state_path.is_file():
             return _default_state(self.config.policy)
         try:
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except Exception:
-            return _default_state(self.config.policy)
+            raw_text = self.state_path.read_text(encoding="utf-8")
+            data = json.loads(raw_text)
+            if not isinstance(data, dict):
+                raise ValueError("state.json root must be a JSON object")
+        except Exception as exc:
+            # Never silently discard a corrupted queue; preserve a forensic backup and fail loudly.
+            ts = int(datetime.now(UTC).timestamp())
+            backup = self.state_path.with_name(f"state.json.corrupt.{ts}")
+            try:
+                if not backup.exists():
+                    backup.write_bytes(self.state_path.read_bytes())
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"Corrupted scheduler state file {self.state_path}: {exc}. "
+                f"Preserved backup at {backup}. Inspect or restore it before restarting compute-sched."
+            ) from exc
         base = _default_state(self.config.policy)
         for k, v in base.items():
             data.setdefault(k, v)
@@ -248,7 +274,7 @@ class SchedulerStore:
         local_output_dir: str | None = None,
         resume_command: str | None = None,
         high_mem: bool = True,
-        max_minutes: int = 360,
+        max_minutes: int | None = None,
         retry_on_preempt: bool = True,
         env: dict[str, str] | None = None,
         notes: str = "",
@@ -295,7 +321,7 @@ class SchedulerStore:
             "remote_output_dir": rout,
             "local_output_dir": lout,
             "high_mem": bool(high_mem),
-            "max_minutes": int(max_minutes),
+            "max_minutes": int(max_minutes) if max_minutes is not None else None,
             "retry_on_preempt": bool(retry_on_preempt),
             "retry_count": 0,
             "max_retries": 2,
@@ -411,6 +437,11 @@ class SchedulerStore:
                 job["status"] = "cancelled"
                 job["finished_at"] = utc_now_iso()
                 job["last_error"] = reason
+            elif job.get("kind") == "kaggle_kernel":
+                raise RuntimeError(
+                    f"Cannot cancel running Kaggle kernel job {job_id!r} ({job.get('kaggle_slug')}): "
+                    "Kaggle CLI does not expose remote kernel cancellation. Cancel it from the Kaggle web UI."
+                )
             else:
                 job["cancel_requested"] = True
                 job["cancel_reason"] = reason
@@ -454,7 +485,11 @@ class SchedulerStore:
                         local_output_dir=raw.get("local_output_dir"),
                         resume_command=raw.get("resume_command"),
                         high_mem=bool(raw.get("high_mem", True)),
-                        max_minutes=int(raw.get("max_minutes") or raw.get("estimated_minutes", 360)),
+                        max_minutes=(
+                            int(raw["max_minutes"])
+                            if raw.get("max_minutes") is not None
+                            else (int(raw["estimated_minutes"]) if raw.get("estimated_minutes") is not None else None)
+                        ),
                         env=raw.get("env"),
                         notes=raw.get("notes", ""),
                     )

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Zhenqiang-Weng/compute-sched",
+  "title": "Compute Scheduler (Colab + Kaggle)",
+  "description": "Machine-wide unified Google Colab + Kaggle GPU/CPU compute scheduler daemon, CLI, and zero-dependency stdio MCP server for multi-agent workflows.",
+  "version": "1.3.0",
+  "repository": {
+    "url": "https://github.com/Zhenqiang-Weng/compute-sched",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "compute-sched",
+      "version": "1.3.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        }
+      ]
+    }
+  ]
+}
