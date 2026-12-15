@@ -2,6 +2,8 @@
 
 [English](README.md) | [中文](README_zh.md)
 
+[![CI](https://github.com/Zhenqiang-Weng/compute-sched/actions/workflows/ci.yml/badge.svg)](https://github.com/Zhenqiang-Weng/compute-sched/actions/workflows/ci.yml) [![compute-sched MCP server](https://glama.ai/mcp/servers/Zhenqiang-Weng/compute-sched/badges/score.svg)](https://glama.ai/mcp/servers/Zhenqiang-Weng/compute-sched)
+
 ![compute-sched](docs/social-preview.png)
 
 **零第三方运行时依赖的跨项目 Google Colab + Kaggle GPU/CPU 统一算力调度守护进程、CLI 与 Stdio MCP Server，让 Antigravity、Codex CLI、Claude Code、Cursor、OpenCode 等多个 AI Agent 并发安全共享远程 GPU，不撞配额、不泄漏空闲 VM。**
@@ -86,6 +88,13 @@ compute-sched daemon logs --tail 50
 - **零遗漏计费 VM**：`create_session` 返回后立即落盘跟踪，即使后续状态探测超时也不会漏记或重复多开。
 - **取消状态强确认**：远程取消失败会标记 `cancel_unconfirmed`，绝不误报已取消；运行中的 Kaggle Kernel 不支持远程取消会明确报错提示。
 - **保护个人会话**：`compute-sched config protect-session <name>` 实时生效，绝不触碰非 `usched-` 或受保护实例。
+
+## 在 Glama 上浏览与测试
+
+访问 [Glama MCP 服务器页面](https://glama.ai/mcp/servers/Zhenqiang-Weng/compute-sched) 即可：
+
+- 浏览全部工具定义并查看质量评分
+- 使用 [MCP Inspector](https://glama.ai/mcp/inspector) 在线检查工具结构
 
 ## 开源协议
 

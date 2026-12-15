@@ -4,6 +4,8 @@
 
 [English](README.md) | [中文](README_zh.md)
 
+[![CI](https://github.com/Zhenqiang-Weng/compute-sched/actions/workflows/ci.yml/badge.svg)](https://github.com/Zhenqiang-Weng/compute-sched/actions/workflows/ci.yml) [![compute-sched MCP server](https://glama.ai/mcp/servers/Zhenqiang-Weng/compute-sched/badges/score.svg)](https://glama.ai/mcp/servers/Zhenqiang-Weng/compute-sched)
+
 ![compute-sched](docs/social-preview.png)
 
 **Queue Google Colab and Kaggle GPU/CPU jobs from any AI coding agent (Antigravity, Codex CLI, Claude Code, Cursor, OpenCode) without quota races, leaked idle VMs, or cross-project collisions — zero third-party runtime dependencies.**
@@ -147,6 +149,13 @@ cd compute-sched
 uv sync
 uv run pytest -v
 ```
+
+## Inspect on Glama
+
+View `compute-sched` on the [Glama MCP Server Directory](https://glama.ai/mcp/servers/Zhenqiang-Weng/compute-sched) to:
+
+- browse the server's tools and check its quality score
+- test the server online using [MCP Inspector](https://glama.ai/mcp/inspector)
 
 ## License
 
