@@ -4,6 +4,8 @@
 
 [![CI](https://github.com/Zhenqiang-Weng/compute-sched/actions/workflows/ci.yml/badge.svg)](https://github.com/Zhenqiang-Weng/compute-sched/actions/workflows/ci.yml) [![compute-sched MCP server](https://glama.ai/mcp/servers/Zhenqiang-Weng/compute-sched/badges/score.svg)](https://glama.ai/mcp/servers/Zhenqiang-Weng/compute-sched)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-zhenqiang-weng-compute-sched-45087e28/badge.svg)](https://www.tensorblock.co/mcp/servers/github-zhenqiang-weng-compute-sched-45087e28)
+
 ![compute-sched](docs/social-preview.png)
 
 **零第三方运行时依赖的跨项目 Google Colab + Kaggle GPU/CPU 统一算力调度守护进程、CLI 与 Stdio MCP Server，让 Antigravity、Codex CLI、Claude Code、Cursor、OpenCode 等多个 AI Agent 并发安全共享远程 GPU，不撞配额、不泄漏空闲 VM。**
