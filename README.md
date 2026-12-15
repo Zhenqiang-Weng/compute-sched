@@ -6,6 +6,8 @@
 
 [![CI](https://github.com/Zhenqiang-Weng/compute-sched/actions/workflows/ci.yml/badge.svg)](https://github.com/Zhenqiang-Weng/compute-sched/actions/workflows/ci.yml) [![compute-sched MCP server](https://glama.ai/mcp/servers/Zhenqiang-Weng/compute-sched/badges/score.svg)](https://glama.ai/mcp/servers/Zhenqiang-Weng/compute-sched)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-zhenqiang-weng-compute-sched-45087e28/badge.svg)](https://www.tensorblock.co/mcp/servers/github-zhenqiang-weng-compute-sched-45087e28)
+
 ![compute-sched](docs/social-preview.png)
 
 **Queue Google Colab and Kaggle GPU/CPU jobs from any AI coding agent (Antigravity, Codex CLI, Claude Code, Cursor, OpenCode) without quota races, leaked idle VMs, or cross-project collisions — zero third-party runtime dependencies.**
