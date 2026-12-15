@@ -4,6 +4,8 @@
 
 [English](README.md) | [中文](README_zh.md)
 
+![compute-sched](docs/social-preview.png)
+
 **Queue Google Colab and Kaggle GPU/CPU jobs from any AI coding agent (Antigravity, Codex CLI, Claude Code, Cursor, OpenCode) without quota races, leaked idle VMs, or cross-project collisions — zero third-party runtime dependencies.**
 
 ## Who This Is For

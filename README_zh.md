@@ -2,6 +2,8 @@
 
 [English](README.md) | [中文](README_zh.md)
 
+![compute-sched](docs/social-preview.png)
+
 **零第三方运行时依赖的跨项目 Google Colab + Kaggle GPU/CPU 统一算力调度守护进程、CLI 与 Stdio MCP Server，让 Antigravity、Codex CLI、Claude Code、Cursor、OpenCode 等多个 AI Agent 并发安全共享远程 GPU，不撞配额、不泄漏空闲 VM。**
 
 ## 架构关系（先看一眼）
